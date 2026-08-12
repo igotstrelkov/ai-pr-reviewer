@@ -2,7 +2,7 @@
 
 An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR.
 
-**Status:** milestone 1 of 12 — core package and the first operation.
+**Status:** milestone 2 of 12 — core package, the first operation, and a local stdio MCP adapter.
 
 ## Architecture
 
@@ -14,11 +14,14 @@ packages/core          ← operations + Zod schemas. LLM-agnostic, adapter-agnos
   src/github/          ← GitHub REST client behind an interface (injectable for tests)
   src/util/            ← PR reference parsing, byte-budget truncation
   src/errors.ts        ← the structured error taxonomy every adapter maps from
+packages/mcp-server     ← local stdio MCP adapter. Thin: validates via the SDK, calls core, maps results.
+  src/build-server.ts   ← registers get_pr_diff on an McpServer; takes credentials via a callback, never reads env
+  src/server.ts         ← the stdio entry point; the only file that knows GITHUB_TOKEN exists
 ```
 
 Core imports no MCP SDK, no model client, no HTTP server, and no terminal I/O. That boundary is asserted by a test, not just documented, so CI fails if someone reaches for a shortcut later.
 
-Adapters still to come: local MCP server (stdio), orchestrator/agent loop, Next.js UI, remote MCP server (post-v1).
+Adapters still to come: orchestrator/agent loop, Next.js UI, remote MCP server (post-v1).
 
 ## Two rules that shape every operation
 
@@ -68,6 +71,39 @@ npm test
 ```
 
 Tests are offline and deterministic: the GitHub client sits behind an interface and tests inject a fake.
+
+## Running the MCP server
+
+`packages/mcp-server` exposes `get_pr_diff` over stdio. Build once, then point an MCP client at the compiled entry point:
+
+```bash
+npm run build
+GITHUB_TOKEN=ghp_xxx node packages/mcp-server/dist/server.js
+```
+
+Inspect it interactively with the MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector node packages/mcp-server/dist/server.js
+```
+
+Cline / Claude Desktop config (add to the client's MCP servers config, e.g. `cline_mcp_settings.json` or Claude Desktop's `claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "pr-reviewer": {
+      "command": "node",
+      "args": ["/absolute/path/to/ai-pr-reviewer/packages/mcp-server/dist/server.js"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_xxx"
+      }
+    }
+  }
+}
+```
+
+The token is read from the `GITHUB_TOKEN` environment variable by `server.ts` alone — it is never a tool argument the model can see or set (see "Two rules" above). Set it in the client's `env` block as shown, not in a shell profile the client won't inherit.
 
 ## Security notes
 
