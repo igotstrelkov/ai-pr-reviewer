@@ -12,9 +12,16 @@ export interface FakeRoute {
   respond: () => GitHubResponse<unknown> | Promise<GitHubResponse<unknown>>;
 }
 
-export function fakeGitHub(routes: FakeRoute[]): GitHubClient {
+export interface FakeGitHub extends GitHubClient {
+  calls: GitHubRequest[];
+}
+
+export function fakeGitHub(routes: FakeRoute[]): FakeGitHub {
+  const calls: GitHubRequest[] = [];
   return {
+    calls,
     async request<T>(req: GitHubRequest): Promise<GitHubResponse<T>> {
+      calls.push(req);
       const route = routes.find((r) => r.match(req));
       if (!route) throw new Error(`No fake route matched: ${req.method ?? 'GET'} ${req.path}`);
       return (await route.respond()) as GitHubResponse<T>;
@@ -56,5 +63,20 @@ export function filesRoute(files: unknown[]): FakeRoute {
   return {
     match: (req) => req.path.includes('/files'),
     respond: () => ({ data: files, link: undefined }),
+  };
+}
+
+export function commentPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    html_url: 'https://github.com/acme/widgets/pull/42#issuecomment-1',
+    ...overrides,
+  };
+}
+
+/** Answers the issue-comment creation call (`POST /issues/123/comments`). */
+export function commentRoute(payload: unknown): FakeRoute {
+  return {
+    match: (req) => req.method === 'POST' && req.path.includes('/comments'),
+    respond: () => ({ data: payload, link: undefined }),
   };
 }

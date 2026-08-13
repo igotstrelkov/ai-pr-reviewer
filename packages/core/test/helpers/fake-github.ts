@@ -74,3 +74,18 @@ export function filesRoute(pages: unknown[][]): FakeRoute {
     },
   };
 }
+
+export function commentPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    html_url: 'https://github.com/acme/widgets/pull/42#issuecomment-1',
+    ...overrides,
+  };
+}
+
+/** Answers the issue-comment creation call (`POST /issues/123/comments`). */
+export function commentRoute(payload: unknown): FakeRoute {
+  return {
+    match: (req) => req.method === 'POST' && req.path.includes('/comments'),
+    respond: () => ({ data: payload, link: undefined }),
+  };
+}

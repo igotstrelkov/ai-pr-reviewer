@@ -141,6 +141,28 @@ describe('getPrDiff', () => {
     expect(() => getPrDiffOutputSchema.parse(result)).not.toThrow();
   });
 
+  it('flags generated paths and reorders them after reviewable ones within the fetched patch budget', async () => {
+    const files = [
+      filePayload({ filename: 'package-lock.json', patch: 'x'.repeat(300) }),
+      filePayload({ filename: 'src/a.ts', patch: 'x'.repeat(300) }),
+      filePayload({ filename: 'src/b.ts', patch: 'x'.repeat(300) }),
+    ];
+    const ctx = ctxWith(pullRequestPayload({ changed_files: 3 }), [files]);
+
+    const result = await getPrDiff(VALID_INPUT, ctx, {
+      maxFiles: 50,
+      maxPatchBytesPerFile: 400,
+      // Only enough total budget for two of the three patches — the
+      // lockfile should be the one left without a patch, not src/b.ts.
+      maxTotalPatchBytes: 600,
+    });
+
+    expect(result.files.map((f) => f.filename)).toEqual(['src/a.ts', 'src/b.ts', 'package-lock.json']);
+    expect(result.files.map((f) => f.generated)).toEqual([false, false, true]);
+    expect(result.files.find((f) => f.filename === 'package-lock.json')?.patchOmitted).toBe(true);
+    expect(result.files.find((f) => f.filename === 'src/b.ts')?.patchOmitted).toBe(false);
+  });
+
   it('propagates upstream failures as OperationError, not raw throws', async () => {
     const ctx: OperationContext = {
       github: {

@@ -58,6 +58,12 @@ export const changedFileSchema = z.object({
     .boolean()
     .describe('True when this file changed but no patch is shown at all.'),
   previousFilename: z.string().optional().describe('Former path, for renamed or copied files.'),
+  generated: z
+    .boolean()
+    .describe(
+      'True when this path looks vendored or build-generated (e.g. a lockfile, node_modules, dist/). ' +
+        'Worth noting if a PR commits it, not worth reviewing line by line.',
+    ),
 });
 
 export type ChangedFile = z.infer<typeof changedFileSchema>;

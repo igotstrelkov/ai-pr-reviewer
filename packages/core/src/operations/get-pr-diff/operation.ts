@@ -3,6 +3,7 @@ import type { OperationContext } from '../../context.js';
 import { OperationError } from '../../errors.js';
 import { parseNextLink } from '../../github/client.js';
 import { byteLength, truncateText, truncationNotice } from '../../util/truncate.js';
+import { isGeneratedPath, orderByReviewability } from '../../util/generated-paths.js';
 import {
   DEFAULT_DIFF_LIMITS,
   getPrDiffInputSchema,
@@ -85,7 +86,10 @@ export async function getPrDiff(
   let patchesTruncated = 0;
   let patchesOmitted = 0;
 
-  const files: ChangedFile[] = rawFiles.map((file) => {
+  // Within the files already fetched, spend the patch budget on real source
+  // changes before vendored/generated ones — the ordering shifts what gets
+  // truncated, not what gets fetched (no extra pages, no extra API calls).
+  const files: ChangedFile[] = orderByReviewability(rawFiles).map((file) => {
     const entry: ChangedFile = {
       filename: file.filename,
       status: normaliseStatus(file.status),
@@ -93,6 +97,7 @@ export async function getPrDiff(
       deletions: file.deletions ?? 0,
       patchTruncated: false,
       patchOmitted: false,
+      generated: isGeneratedPath(file.filename),
       ...(file.previous_filename ? { previousFilename: file.previous_filename } : {}),
     };
 
