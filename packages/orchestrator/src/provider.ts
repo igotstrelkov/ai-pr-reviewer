@@ -76,3 +76,38 @@ export interface GenerateResponse {
 export interface LLMProvider {
   generate(req: GenerateRequest): Promise<GenerateResponse>;
 }
+
+/**
+ * Normalised shape for a failed `generate()` call — the model-call-layer
+ * counterpart to core's `OperationError` (same `retryable` idea, so the loop
+ * or CLI could one day react to this the same way it already reacts to a
+ * tool's `isError` outcome). Nothing in the loop constructs or catches this
+ * today; `runReview()` still just lets a rejected `generate()` promise
+ * propagate, same as before this type existed. This only gives that
+ * rejection a stable, inspectable shape instead of an arbitrary SDK error.
+ */
+export type ProviderErrorCode = 'rate_limited' | 'context_length_exceeded' | 'transport_error' | 'other';
+
+export interface ProviderErrorOptions {
+  retryable?: boolean;
+  cause?: unknown;
+}
+
+const DEFAULT_PROVIDER_RETRYABLE: Record<ProviderErrorCode, boolean> = {
+  rate_limited: true,
+  context_length_exceeded: false,
+  transport_error: true,
+  other: false,
+};
+
+export class ProviderError extends Error {
+  override readonly name = 'ProviderError';
+  readonly code: ProviderErrorCode;
+  readonly retryable: boolean;
+
+  constructor(code: ProviderErrorCode, message: string, options: ProviderErrorOptions = {}) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.code = code;
+    this.retryable = options.retryable ?? DEFAULT_PROVIDER_RETRYABLE[code];
+  }
+}

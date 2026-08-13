@@ -9,9 +9,12 @@ export type {
   ToolCall,
   ToolResult,
   ToolSpec,
+  ProviderErrorCode,
 } from './provider.js';
+export { ProviderError } from './provider.js';
 
 export { createOpenRouterProvider, type OpenRouterProviderConfig } from './providers/openrouter.js';
+export { createOpenAIProvider, type OpenAIProviderConfig } from './providers/openai.js';
 
 export type { ToolCallOutcome, ToolCaller } from './tool-caller.js';
 

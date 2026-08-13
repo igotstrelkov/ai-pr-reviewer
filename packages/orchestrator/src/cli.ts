@@ -1,12 +1,46 @@
 import { fileURLToPath } from 'node:url';
 import { parsePrRef } from '@pr-reviewer/core';
 import { createOpenRouterProvider } from './providers/openrouter.js';
+import { createOpenAIProvider } from './providers/openai.js';
 import { connectMcpToolCaller } from './mcp-tool-caller.js';
 import { runReview } from './run.js';
 import { renderReviewMarkdown } from './render-review.js';
+import type { LLMProvider } from './provider.js';
 import type { TraceEvent } from './review.js';
 
-const DEFAULT_MODEL = 'openai/gpt-4o-mini';
+const DEFAULT_OPENROUTER_MODEL = 'openai/gpt-4o-mini';
+// A long-established, verifiably real model id — deliberately not a guess at
+// whatever the newest id happens to be, since that goes stale fast. Override
+// via OPENAI_MODEL for anything newer.
+const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
+
+type ProviderChoice = 'openrouter' | 'openai';
+
+/**
+ * Provider selection, resolved once, here — the "one place" milestone 4
+ * asks for. Defaults to openrouter (the provider that already works) so a
+ * missing OPENAI_API_KEY never breaks an existing run that never asked for
+ * the new provider.
+ */
+function resolveProviderChoice(): ProviderChoice {
+  const raw = process.env['PR_REVIEWER_PROVIDER'];
+  if (!raw || raw === 'openrouter') return 'openrouter';
+  if (raw === 'openai') return 'openai';
+  usageError(`Unknown PR_REVIEWER_PROVIDER "${raw}". Expected "openrouter" or "openai".`);
+}
+
+function createProvider(choice: ProviderChoice): { provider: LLMProvider; model: string } {
+  if (choice === 'openai') {
+    const apiKey = process.env['OPENAI_API_KEY'];
+    if (!apiKey) usageError('OPENAI_API_KEY is not set (PR_REVIEWER_PROVIDER=openai).');
+    const model = process.env['OPENAI_MODEL'] || DEFAULT_OPENAI_MODEL;
+    return { provider: createOpenAIProvider({ apiKey, model }), model };
+  }
+  const apiKey = process.env['OPENROUTER_API_KEY'];
+  if (!apiKey) usageError('OPENROUTER_API_KEY is not set.');
+  const model = process.env['OPENROUTER_MODEL'] || DEFAULT_OPENROUTER_MODEL;
+  return { provider: createOpenRouterProvider({ apiKey, model }), model };
+}
 
 // Matches mcp-server's WritePolicy, minus 'deny' — the CLI only ever offers
 // "show me" or "post for real"; 'deny' exists for other ToolCaller/server
@@ -62,24 +96,24 @@ function formatTraceEvent(event: TraceEvent): string {
 async function main(): Promise<void> {
   const { prRefArg, writePolicy } = parseArgs(process.argv.slice(2));
 
-  const openrouterApiKey = process.env['OPENROUTER_API_KEY'];
+  const providerChoice = resolveProviderChoice();
   const githubToken = process.env['GITHUB_TOKEN'];
-  if (!openrouterApiKey) usageError('OPENROUTER_API_KEY is not set.');
   if (!githubToken) usageError('GITHUB_TOKEN is not set.');
-  const model = process.env['OPENROUTER_MODEL'] || DEFAULT_MODEL;
+  const { provider, model } = createProvider(providerChoice);
 
   const prRef = parsePrRef(prRefArg);
   // packages/orchestrator/dist/cli.js -> packages/mcp-server/dist/server.js
   const serverPath = fileURLToPath(new URL('../../mcp-server/dist/server.js', import.meta.url));
 
-  const provider = createOpenRouterProvider({ apiKey: openrouterApiKey, model });
   const toolCaller = await connectMcpToolCaller({
     serverPath,
     env: { GITHUB_TOKEN: githubToken, PR_REVIEWER_WRITE_POLICY: writePolicy },
   });
 
   try {
-    console.error(`Reviewing ${prRef.owner}/${prRef.repo}#${prRef.prNumber} with ${model} (write policy: ${writePolicy})...`);
+    console.error(
+      `Reviewing ${prRef.owner}/${prRef.repo}#${prRef.prNumber} with ${providerChoice}:${model} (write policy: ${writePolicy})...`,
+    );
     const result = await runReview({ prRef, provider, toolCaller });
 
     for (const event of result.trace) console.error(formatTraceEvent(event));
