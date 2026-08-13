@@ -1,0 +1,16 @@
+{
+  "name": "@pr-reviewer/orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent orchestrator: MCP client, provider seam, tool-calling loop, and review guardrails.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@openrouter/ai-sdk-provider": "^3.0.0",
+    "ai": "^7.0.0"
+  }
+}
