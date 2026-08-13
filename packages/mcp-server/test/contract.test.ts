@@ -2,13 +2,28 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Client } from '@modelcontextprotocol/client';
 import { OperationError, getPrDiffOutputSchema, type GitHubClient } from '@pr-reviewer/core';
-import { buildServer } from '../src/build-server.js';
-import { fakeGitHub, filePayload, filesRoute, prRoute, pullRequestPayload } from './helpers/fake-github.js';
+import { buildServer, type WritePolicy } from '../src/build-server.js';
+import {
+  commentPayload,
+  commentRoute,
+  fakeGitHub,
+  filePayload,
+  filesRoute,
+  prRoute,
+  pullRequestPayload,
+} from './helpers/fake-github.js';
 
 const VALID_ARGS = { owner: 'acme', repo: 'widgets', prNumber: 42 };
+const VALID_COMMENT_ARGS = { ...VALID_ARGS, body: 'Looks good to me.' };
 
-async function connectedClient(github: GitHubClient) {
-  const server = buildServer(() => ({ github }));
+// 'dry-run' is production's own safe default (see server.ts) — matching it
+// here means a test that doesn't care about write policy still exercises
+// the same posture a real, unconfigured server would.
+async function connectedClient(github: GitHubClient, writePolicy: WritePolicy = 'dry-run') {
+  const server = buildServer(
+    () => ({ github }),
+    () => writePolicy,
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: 'test-client', version: '0.0.0' });
@@ -65,5 +80,50 @@ describe('mcp-server contract', () => {
     const result = await client.callTool({ name: 'get_pr_diff', arguments: { owner: 'acme' } });
 
     expect(result.isError).toBe(true);
+  });
+
+  it('lists post_pr_comment with a schema in place', async () => {
+    const client = await connectedClient(fakeGitHub([]));
+
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === 'post_pr_comment');
+
+    expect(tool).toBeDefined();
+    expect(tool?.inputSchema).toBeDefined();
+    expect(tool?.outputSchema).toBeDefined();
+    // dryRun must never be part of what the model is told it can set.
+    expect(JSON.stringify(tool?.inputSchema)).not.toContain('dryRun');
+  });
+
+  it('defaults to dry run and never calls GitHub for real', async () => {
+    const github = fakeGitHub([commentRoute(commentPayload())]);
+    const client = await connectedClient(github, 'dry-run');
+
+    const result = await client.callTool({ name: 'post_pr_comment', arguments: VALID_COMMENT_ARGS });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({ posted: false, dryRun: true });
+    expect(github.calls).toHaveLength(0);
+  });
+
+  it('denies posting under a deny policy without touching core or GitHub', async () => {
+    const github = fakeGitHub([commentRoute(commentPayload())]);
+    const client = await connectedClient(github, 'deny');
+
+    const result = await client.callTool({ name: 'post_pr_comment', arguments: VALID_COMMENT_ARGS });
+
+    expect(result.isError).toBe(true);
+    expect(github.calls).toHaveLength(0);
+  });
+
+  it('posts for real under a confirm policy', async () => {
+    const github = fakeGitHub([commentRoute(commentPayload())]);
+    const client = await connectedClient(github, 'confirm');
+
+    const result = await client.callTool({ name: 'post_pr_comment', arguments: VALID_COMMENT_ARGS });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ posted: true, dryRun: false });
+    expect(github.calls).toHaveLength(1);
   });
 });

@@ -37,4 +37,7 @@ export {
 
 export { truncateText, byteLength, truncationNotice, type TruncateResult } from './util/truncate.js';
 
+export { isGeneratedPath, orderByReviewability } from './util/generated-paths.js';
+
 export * from './operations/get-pr-diff/index.js';
+export * from './operations/post-pr-comment/index.js';

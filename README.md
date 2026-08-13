@@ -2,7 +2,7 @@
 
 An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR.
 
-**Status:** milestone 2 of 12 — core package, the first operation, and a local stdio MCP adapter.
+**Status:** milestone 3 (stage 1 of 4) of 12 — `get_pr_diff` and `post_pr_comment` in core, both exposed by the local stdio MCP adapter. The agent orchestrator, a provider integration, and the CLI are still to come.
 
 ## Architecture
 
@@ -15,8 +15,8 @@ packages/core          ← operations + Zod schemas. LLM-agnostic, adapter-agnos
   src/util/            ← PR reference parsing, byte-budget truncation
   src/errors.ts        ← the structured error taxonomy every adapter maps from
 packages/mcp-server     ← local stdio MCP adapter. Thin: validates via the SDK, calls core, maps results.
-  src/build-server.ts   ← registers get_pr_diff on an McpServer; takes credentials via a callback, never reads env
-  src/server.ts         ← the stdio entry point; the only file that knows GITHUB_TOKEN exists
+  src/build-server.ts   ← registers both tools on an McpServer; credentials + write policy arrive via callbacks, never env
+  src/server.ts         ← the stdio entry point; the only file that knows GITHUB_TOKEN / PR_REVIEWER_WRITE_POLICY exist
 ```
 
 Core imports no MCP SDK, no model client, no HTTP server, and no terminal I/O. That boundary is asserted by a test, not just documented, so CI fails if someone reaches for a shortcut later.
@@ -27,12 +27,12 @@ Adapters still to come: orchestrator/agent loop, Next.js UI, remote MCP server (
 
 **Credentials are never tool arguments.** An operation's Zod `inputSchema` describes only what the model may choose. Authenticated clients arrive separately via `OperationContext`, which each adapter populates from its own context — environment variables for local MCP, the authenticated request for remote MCP. A model cannot name a credential it cannot see.
 
-**Budgets are operator config, not model input.** Diff size limits live in `DiffLimits`, outside the input schema, so the model cannot raise its own ceiling and blow the context window.
+**Budgets are operator config, not model input.** Diff size limits live in `DiffLimits`, outside the input schema, so the model cannot raise its own ceiling and blow the context window. Write modes follow the same rule: `post_pr_comment`'s `dryRun` is never a schema field, only a required function parameter / MCP write-policy callback — see "Running the MCP server" below.
 
 ## Adding a tool
 
 1. Define input/output Zod schemas in `packages/core/src/operations/<tool>/schema.ts`.
-2. Add the operation function in `operation.ts`, taking `(rawInput, ctx, limits?)`.
+2. Add the operation function in `operation.ts`, taking `(rawInput, ctx, options?)` — operator config outside the model-facing schema, optional-with-a-default for budgets, required-with-no-default when it's safety-critical (e.g. `post_pr_comment`'s `{ dryRun }`).
 3. Export it and its model-facing description from the operation's `index.ts`.
 4. Register it in the MCP adapter — the same Zod object becomes `registerTool`'s `inputSchema`, and the SDK derives the JSON Schema the model sees.
 5. Optionally expose it via the CLI, remote server, or a Skill.
@@ -43,10 +43,10 @@ The schema is written once. The MCP adapter, the provider adapter (OpenAI/Claude
 
 | Tool | Status | Notes |
 | --- | --- | --- |
-| `get_pr_diff` | implemented | Paginates the changed-file list; truncates against a byte budget. |
+| `get_pr_diff` | implemented | Paginates the changed-file list; truncates against a byte budget; orders generated/vendored files last. |
 | `get_file_contents` | planned | Read at `headSha` so the view matches the diff. |
 | `search_codebase` | planned | Embedding retrieval. |
-| `post_pr_comment` | planned | Only write action; gated by elicitation + host consent. |
+| `post_pr_comment` | implemented | Only write action. Server-side `input_required` elicitation is a later milestone — see "Running the MCP server". |
 
 ### `get_pr_diff` truncation behaviour
 
@@ -57,6 +57,15 @@ Large diffs degrade in a deliberate order, so the model always knows the *shape*
 3. Beyond `maxFiles`, files are dropped and counted in `truncation.filesOmitted`.
 
 Every degradation is reported in the output. `headSha` is returned so the agent can pull anything omitted with `get_file_contents` against the exact commit this diff describes, rather than a branch name that may have moved.
+
+Before any of this, files are reordered (not re-fetched) so vendored/generated paths — lockfiles, `node_modules/`, `dist/`, `.min.js`, etc. — sink to the end of the already-fetched set, giving real source changes first claim on the patch budget. Each file also carries `generated: boolean` for the same reason: worth noting if a PR commits one, not worth reviewing line by line.
+
+### `post_pr_comment` and dry runs
+
+The only mutating operation. `dryRun` is never a tool argument — it can't be, since the MCP server and its caller are separate processes with no shared memory to carry a per-call decision through. Instead:
+
+- `postPrComment(rawInput, ctx, { dryRun })` in core takes it as a required function parameter.
+- The MCP adapter reads a `PR_REVIEWER_WRITE_POLICY` environment variable (`confirm` | `deny` | `dry-run`) once at server startup, **defaulting to `dry-run`** for anything unset or unrecognised — the tool is registered safely by default, and posting for real requires an explicit opt-in from whatever spawns the server.
 
 ## Errors
 
@@ -74,11 +83,17 @@ Tests are offline and deterministic: the GitHub client sits behind an interface 
 
 ## Running the MCP server
 
-`packages/mcp-server` exposes `get_pr_diff` over stdio. Build once, then point an MCP client at the compiled entry point:
+`packages/mcp-server` exposes `get_pr_diff` and `post_pr_comment` over stdio. Build once, then point an MCP client at the compiled entry point:
 
 ```bash
 npm run build
 GITHUB_TOKEN=ghp_xxx node packages/mcp-server/dist/server.js
+```
+
+By default `post_pr_comment` runs in dry-run mode — it validates and returns what it would post without calling GitHub. To actually allow posting, set `PR_REVIEWER_WRITE_POLICY=confirm`; set it to `deny` to have the tool refuse every call outright:
+
+```bash
+GITHUB_TOKEN=ghp_xxx PR_REVIEWER_WRITE_POLICY=confirm node packages/mcp-server/dist/server.js
 ```
 
 Inspect it interactively with the MCP Inspector:
@@ -96,14 +111,15 @@ Cline / Claude Desktop config (add to the client's MCP servers config, e.g. `cli
       "command": "node",
       "args": ["/absolute/path/to/ai-pr-reviewer/packages/mcp-server/dist/server.js"],
       "env": {
-        "GITHUB_TOKEN": "ghp_xxx"
+        "GITHUB_TOKEN": "ghp_xxx",
+        "PR_REVIEWER_WRITE_POLICY": "dry-run"
       }
     }
   }
 }
 ```
 
-The token is read from the `GITHUB_TOKEN` environment variable by `server.ts` alone — it is never a tool argument the model can see or set (see "Two rules" above). Set it in the client's `env` block as shown, not in a shell profile the client won't inherit.
+Both variables are read by `server.ts` alone — neither is a tool argument the model can see or set (see "Two rules" above). Set them in the client's `env` block as shown, not in a shell profile the client won't inherit.
 
 ## Security notes
 
