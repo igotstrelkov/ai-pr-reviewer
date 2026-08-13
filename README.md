@@ -2,7 +2,7 @@
 
 An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR.
 
-**Status:** milestone 3 (stage 3 of 4) of 12 — `get_pr_diff` and `post_pr_comment` in core, exposed by the local stdio MCP adapter; an OpenRouter provider and a guardrailed agent loop in `packages/orchestrator`, live-verified end to end against a real PR. Only the CLI entry point and the host-side write-confirmation gate (stage 4) are left.
+**Status:** milestone 3 of 12 complete — `get_pr_diff` and `post_pr_comment` in core, exposed by the local stdio MCP adapter; an OpenRouter provider and a guardrailed agent loop in `packages/orchestrator`; a CLI that has posted a real review comment end to end. Milestone 4 (a second provider) is next.
 
 ## Architecture
 
@@ -21,11 +21,12 @@ packages/orchestrator   ← MCP client + provider seam + the tool-calling loop. 
   src/provider.ts       ← LLMProvider interface, zero dependency on any model SDK
   src/providers/openrouter.ts ← the one implementation so far (milestone 4 adds a second behind the same interface)
   src/run.ts            ← runReview() — the loop and all five guardrails
+  src/cli.ts            ← the entry point: parses argv/env, renders the review, always attempts the post
 ```
 
 Core imports no MCP SDK, no model client, no HTTP server, and no terminal I/O. That boundary is asserted by a test, not just documented, so CI fails if someone reaches for a shortcut later.
 
-Adapters still to come: the CLI entry point (milestone 3 stage 4), Next.js UI, remote MCP server (post-v1).
+Adapters still to come: Next.js UI, remote MCP server (post-v1).
 
 ## Two rules that shape every operation
 
@@ -125,9 +126,30 @@ Cline / Claude Desktop config (add to the client's MCP servers config, e.g. `cli
 
 Both variables are read by `server.ts` alone — neither is a tool argument the model can see or set (see "Two rules" above). Set them in the client's `env` block as shown, not in a shell profile the client won't inherit.
 
-## The agent loop
+## The agent loop and CLI
 
-`packages/orchestrator` connects to the MCP server as a client (spawning it as a child process — no shared memory with the server, which is why `post_pr_comment`'s write policy travels as an env var rather than a call argument, same as `GITHUB_TOKEN`), discovers its tools, and drives the tool-calling loop. There's no CLI yet (milestone 3 stage 4), but it's fully usable programmatically:
+`packages/orchestrator` connects to the MCP server as a client (spawning it as a child process — no shared memory with the server, which is why `post_pr_comment`'s write policy travels as an env var rather than a call argument, same as `GITHUB_TOKEN`), discovers its tools, and drives the tool-calling loop.
+
+```bash
+npm run build
+export OPENROUTER_API_KEY=sk-or-...
+export GITHUB_TOKEN=ghp_xxx
+
+# Review only — never posts, regardless of what the model does.
+node packages/orchestrator/dist/cli.js acme/widgets#42 --dry-run
+
+# Review AND post a real comment. --confirm is required for this — no
+# flag at all still means dry-run (see "Two rules" above: write modes
+# are operator config, and an auto-confirm default is exactly what
+# that rule exists to prevent).
+node packages/orchestrator/dist/cli.js acme/widgets#42 --confirm
+```
+
+The run's trace (one line per model call / tool call / guardrail event) goes to stderr; the final review JSON goes to stdout, so `... | jq .findings` works. `OPENROUTER_MODEL` overrides the default model (`openai/gpt-4o-mini`).
+
+**The model never calls `post_pr_comment` itself** — the system prompt only ever asks it for the JSON review as its final answer. The CLI takes that validated review, renders it to Markdown, and calls `post_pr_comment` itself, directly, through the same `ToolCaller` the loop used — a host decision, not something left to the model's judgment. The call is always attempted; `PR_REVIEWER_WRITE_POLICY` (set by the CLI's `--dry-run`/`--confirm` flag) is what actually decides whether GitHub gets touched.
+
+It's also fully usable programmatically, without the CLI:
 
 ```ts
 import { createOpenRouterProvider, connectMcpToolCaller, runReview } from '@pr-reviewer/orchestrator';

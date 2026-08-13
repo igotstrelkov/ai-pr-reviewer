@@ -26,3 +26,5 @@ export { reviewSchema, type Review, type RunResult, type TraceEvent } from './re
 export { SYSTEM_PROMPT } from './system-prompt.js';
 
 export { runReview, ReviewParseError, type RunOptions } from './run.js';
+
+export { renderReviewMarkdown } from './render-review.js';
