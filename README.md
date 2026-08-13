@@ -2,8 +2,6 @@
 
 An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR.
 
-**Status:** milestone 3 of 12 complete — `get_pr_diff` and `post_pr_comment` in core, exposed by the local stdio MCP adapter; an OpenRouter provider and a guardrailed agent loop in `packages/orchestrator`; a CLI that has posted a real review comment end to end. Milestone 4 (a second provider) is next.
-
 ## Architecture
 
 The organising decision is that tool logic lives in a **core package**, and every surface is a **thin adapter** over it.
@@ -15,11 +13,12 @@ packages/core          ← operations + Zod schemas. LLM-agnostic, adapter-agnos
   src/util/            ← PR reference parsing, byte-budget truncation
   src/errors.ts        ← the structured error taxonomy every adapter maps from
 packages/mcp-server     ← local stdio MCP adapter. Thin: validates via the SDK, calls core, maps results.
-  src/build-server.ts   ← registers both tools on an McpServer; credentials + write policy arrive via callbacks, never env
+  src/build-server.ts   ← registers all three tools on an McpServer; credentials + write policy arrive via callbacks, never env
   src/server.ts         ← the stdio entry point; the only file that knows GITHUB_TOKEN / PR_REVIEWER_WRITE_POLICY exist
 packages/orchestrator   ← MCP client + provider seam + the tool-calling loop. See "The agent loop" below.
   src/provider.ts       ← LLMProvider interface, zero dependency on any model SDK
-  src/providers/openrouter.ts ← the one implementation so far (milestone 4 adds a second behind the same interface)
+  src/providers/openrouter.ts ← the OpenRouter implementation, via the `ai` SDK
+  src/providers/openai.ts     ← the OpenAI implementation, direct against the `openai` SDK
   src/run.ts            ← runReview() — the loop and all five guardrails
   src/cli.ts            ← the entry point: parses argv/env, renders the review, always attempts the post
 ```
@@ -49,8 +48,8 @@ The schema is written once. The MCP adapter, the provider adapter (OpenAI/Claude
 | Tool | Status | Notes |
 | --- | --- | --- |
 | `get_pr_diff` | implemented | Paginates the changed-file list; truncates against a byte budget; orders generated/vendored files last. |
-| `get_file_contents` | planned | Read at `headSha` so the view matches the diff. |
-| `search_codebase` | planned | Embedding retrieval. |
+| `get_file_contents` | implemented | Reads a line-range slice of a file at a pinned `ref` (pass `get_pr_diff`'s `headSha`); byte-budgeted, with binary detection and a clean structured error above GitHub's ~1 MB inline-content ceiling. |
+| `search_codebase` | planned | Embedding retrieval. May be scoped down or dropped. |
 | `post_pr_comment` | implemented | Only write action. Server-side `input_required` elicitation is a later milestone — see "Running the MCP server". |
 
 ### `get_pr_diff` truncation behaviour
@@ -64,6 +63,15 @@ Large diffs degrade in a deliberate order, so the model always knows the *shape*
 Every degradation is reported in the output. `headSha` is returned so the agent can pull anything omitted with `get_file_contents` against the exact commit this diff describes, rather than a branch name that may have moved.
 
 Before any of this, files are reordered (not re-fetched) so vendored/generated paths — lockfiles, `node_modules/`, `dist/`, `.min.js`, etc. — sink to the end of the already-fetched set, giving real source changes first claim on the patch budget. Each file also carries `generated: boolean` for the same reason: worth noting if a PR commits one, not worth reviewing line by line.
+
+### `get_file_contents` and commit pinning
+
+Recovers what `get_pr_diff` truncated, or reads a file the diff never touched (a caller, an interface, a test) to check whether a change is safe in context.
+
+- `ref` is required — pass the `headSha` from `get_pr_diff` so the read is pinned to the exact commit the diff described, not whatever a branch has moved to since.
+- `startLine`/`endLine` are 1-based, inclusive, and clamp to the file rather than erroring on an out-of-range value; both are optional, so omitting them reads the whole file.
+- Binary files are detected (a NUL-byte scan, not a trusted extension) and return `isBinary: true` with no `content` — never a base64 dump into the model's context.
+- Files above GitHub's inline-content ceiling (Contents API only returns `content` for files up to ~1 MB) fail as a clean `invalid_input` `OperationError`, not a crash.
 
 ### `post_pr_comment` and dry runs
 
@@ -88,7 +96,7 @@ Tests are offline and deterministic: the GitHub client sits behind an interface 
 
 ## Running the MCP server
 
-`packages/mcp-server` exposes `get_pr_diff` and `post_pr_comment` over stdio. Build once, then point an MCP client at the compiled entry point:
+`packages/mcp-server` exposes `get_pr_diff`, `get_file_contents`, and `post_pr_comment` over stdio. Build once, then point an MCP client at the compiled entry point:
 
 ```bash
 npm run build
@@ -147,9 +155,17 @@ node packages/orchestrator/dist/cli.js acme/widgets#42 --confirm
 
 The run's trace (one line per model call / tool call / guardrail event) goes to stderr; the final review JSON goes to stdout, so `... | jq .findings` works. `OPENROUTER_MODEL` overrides the default model (`openai/gpt-4o-mini`).
 
+Two providers are available behind the same `LLMProvider` interface, chosen once via `PR_REVIEWER_PROVIDER` (defaults to `openrouter`, so an existing setup with no `OPENAI_API_KEY` is unaffected):
+
+```bash
+export PR_REVIEWER_PROVIDER=openai
+export OPENAI_API_KEY=sk-...
+export OPENAI_MODEL=gpt-4o-mini   # optional, this is already the default
+```
+
 **The model never calls `post_pr_comment` itself** — the system prompt only ever asks it for the JSON review as its final answer. The CLI takes that validated review, renders it to Markdown, and calls `post_pr_comment` itself, directly, through the same `ToolCaller` the loop used — a host decision, not something left to the model's judgment. The call is always attempted; `PR_REVIEWER_WRITE_POLICY` (set by the CLI's `--dry-run`/`--confirm` flag) is what actually decides whether GitHub gets touched.
 
-It's also fully usable programmatically, without the CLI:
+It's also fully usable programmatically, without the CLI (swap in `createOpenAIProvider({ apiKey, model })` for the OpenAI path — same `LLMProvider` shape either way):
 
 ```ts
 import { createOpenRouterProvider, connectMcpToolCaller, runReview } from '@pr-reviewer/orchestrator';
@@ -168,7 +184,7 @@ await toolCaller.close();
 
 The loop enforces five guardrails, each with its own test in `packages/orchestrator/test/run.test.ts`:
 
-- **Iteration cap** (default 8) — hard stop; on hitting it, returns a best-effort review flagged `hitCap: true` rather than looping unbounded.
+- **Iteration cap** (default 15) — hard stop; on hitting it, returns a best-effort review flagged `hitCap: true` rather than looping unbounded.
 - **Tool-failure recovery** — a failed tool call is reported back to the model as a message, not a thrown exception; the run continues.
 - **Repo pinning** — a run is started against one PR reference. Any tool call naming a different owner/repo/PR number is rejected before it ever reaches the MCP server — a PR diff is untrusted input, and an agent that can be talked into acting on a different repository is the failure mode this guards against.
 - **Output validation + one repair** — the final answer must parse into the review shape below; on failure, one repair round-trip (the parse error is sent back to the model), then a clear thrown error — never a half-parsed review.

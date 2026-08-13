@@ -89,3 +89,32 @@ export function commentRoute(payload: unknown): FakeRoute {
     respond: () => ({ data: payload, link: undefined }),
   };
 }
+
+/**
+ * Builds a "Get repository content" response for a regular text/binary file.
+ * `text` is encoded as base64 the way GitHub actually returns it — tests
+ * exercise the real decode path, not a shortcut around it.
+ */
+export function fileContentsPayload(text: string, overrides: Record<string, unknown> = {}) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return {
+    type: 'file',
+    encoding: 'base64',
+    size: bytes.length,
+    name: 'file.ts',
+    path: 'src/file.ts',
+    sha: 'b'.repeat(40),
+    content: btoa(binary),
+    ...overrides,
+  };
+}
+
+/** Answers the contents call (`GET /repos/o/r/contents/<path>`). */
+export function contentsRoute(payload: unknown): FakeRoute {
+  return {
+    match: (req) => req.path.includes('/contents/'),
+    respond: () => ({ data: payload, link: undefined }),
+  };
+}
