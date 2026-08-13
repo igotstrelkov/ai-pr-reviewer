@@ -2,7 +2,7 @@
 
 An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR.
 
-**Status:** milestone 3 (stage 1 of 4) of 12 — `get_pr_diff` and `post_pr_comment` in core, both exposed by the local stdio MCP adapter. The agent orchestrator, a provider integration, and the CLI are still to come.
+**Status:** milestone 3 (stage 3 of 4) of 12 — `get_pr_diff` and `post_pr_comment` in core, exposed by the local stdio MCP adapter; an OpenRouter provider and a guardrailed agent loop in `packages/orchestrator`, live-verified end to end against a real PR. Only the CLI entry point and the host-side write-confirmation gate (stage 4) are left.
 
 ## Architecture
 
@@ -17,11 +17,15 @@ packages/core          ← operations + Zod schemas. LLM-agnostic, adapter-agnos
 packages/mcp-server     ← local stdio MCP adapter. Thin: validates via the SDK, calls core, maps results.
   src/build-server.ts   ← registers both tools on an McpServer; credentials + write policy arrive via callbacks, never env
   src/server.ts         ← the stdio entry point; the only file that knows GITHUB_TOKEN / PR_REVIEWER_WRITE_POLICY exist
+packages/orchestrator   ← MCP client + provider seam + the tool-calling loop. See "The agent loop" below.
+  src/provider.ts       ← LLMProvider interface, zero dependency on any model SDK
+  src/providers/openrouter.ts ← the one implementation so far (milestone 4 adds a second behind the same interface)
+  src/run.ts            ← runReview() — the loop and all five guardrails
 ```
 
 Core imports no MCP SDK, no model client, no HTTP server, and no terminal I/O. That boundary is asserted by a test, not just documented, so CI fails if someone reaches for a shortcut later.
 
-Adapters still to come: orchestrator/agent loop, Next.js UI, remote MCP server (post-v1).
+Adapters still to come: the CLI entry point (milestone 3 stage 4), Next.js UI, remote MCP server (post-v1).
 
 ## Two rules that shape every operation
 
@@ -121,8 +125,46 @@ Cline / Claude Desktop config (add to the client's MCP servers config, e.g. `cli
 
 Both variables are read by `server.ts` alone — neither is a tool argument the model can see or set (see "Two rules" above). Set them in the client's `env` block as shown, not in a shell profile the client won't inherit.
 
+## The agent loop
+
+`packages/orchestrator` connects to the MCP server as a client (spawning it as a child process — no shared memory with the server, which is why `post_pr_comment`'s write policy travels as an env var rather than a call argument, same as `GITHUB_TOKEN`), discovers its tools, and drives the tool-calling loop. There's no CLI yet (milestone 3 stage 4), but it's fully usable programmatically:
+
+```ts
+import { createOpenRouterProvider, connectMcpToolCaller, runReview } from '@pr-reviewer/orchestrator';
+import { parsePrRef } from '@pr-reviewer/core';
+
+const provider = createOpenRouterProvider({ apiKey: process.env.OPENROUTER_API_KEY!, model: 'openai/gpt-4o-mini' });
+const toolCaller = await connectMcpToolCaller({
+  serverPath: 'packages/mcp-server/dist/server.js',
+  env: { GITHUB_TOKEN: process.env.GITHUB_TOKEN!, PR_REVIEWER_WRITE_POLICY: 'dry-run' },
+});
+
+const result = await runReview({ prRef: parsePrRef('acme/widgets#42'), provider, toolCaller });
+console.log(result.review); // { summary, findings, risks, suggestions }
+await toolCaller.close();
+```
+
+The loop enforces five guardrails, each with its own test in `packages/orchestrator/test/run.test.ts`:
+
+- **Iteration cap** (default 8) — hard stop; on hitting it, returns a best-effort review flagged `hitCap: true` rather than looping unbounded.
+- **Tool-failure recovery** — a failed tool call is reported back to the model as a message, not a thrown exception; the run continues.
+- **Repo pinning** — a run is started against one PR reference. Any tool call naming a different owner/repo/PR number is rejected before it ever reaches the MCP server — a PR diff is untrusted input, and an agent that can be talked into acting on a different repository is the failure mode this guards against.
+- **Output validation + one repair** — the final answer must parse into the review shape below; on failure, one repair round-trip (the parse error is sent back to the model), then a clear thrown error — never a half-parsed review.
+- **Context budget** — the oldest tool results are dropped once the conversation's estimated size passes a configured ceiling, rather than letting a request fail outright.
+
+Review shape (`reviewSchema` in `packages/orchestrator/src/review.ts`):
+
+```ts
+{
+  summary: string;
+  findings: { file: string; line?: number; severity: 'info' | 'minor' | 'major'; comment: string }[];
+  risks: string[];
+  suggestions: string[];
+}
+```
+
 ## Security notes
 
 - `GITHUB_TOKEN` needs only contents read plus pull request read/write. Never committed, never sent to the browser.
-- PR titles, bodies, and diffs are **untrusted data, not instructions**. `parsePrRef` fails closed on any host outside the GitHub allowlist so an injected link in PR content cannot redirect a call.
+- PR titles, bodies, and diffs are **untrusted data, not instructions**. `parsePrRef` fails closed on any host outside the GitHub allowlist so an injected link in PR content cannot redirect a call. The orchestrator's system prompt states this explicitly to the model, and the repo-pinning guardrail enforces it in code regardless of what the model decides — a mismatched tool call never reaches the MCP server at all.
 - Owner and repo arguments are pattern-validated, which also blocks path traversal through URL interpolation.

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR. **Status: milestone 3 (stage 1) of 12** — core has `get_pr_diff` and `post_pr_comment` (the only mutating operation), both exposed by the local stdio MCP adapter (`packages/mcp-server`). The agent orchestrator, a provider integration, and the CLI entry point are the rest of milestone 3 and not yet built. Everything past that (UI, remote MCP server, eval harness) is further out.
+An AI agent that reviews GitHub pull requests by orchestrating MCP tools, grounding its comments in the codebase via retrieval, and posting a structured review back to the PR. **Status: milestone 3 (stage 3 of 4) of 12** — core has `get_pr_diff` and `post_pr_comment`, both exposed by the local stdio MCP adapter (`packages/mcp-server`); `packages/orchestrator` has a working OpenRouter provider and an agent loop with all five guardrails, live-verified end to end against a real PR. Only the CLI entry point and the host-side write-confirmation gate (milestone 3 stage 4) remain. Everything past that (UI, remote MCP server, eval harness) is further out.
 
 ## Commands
 
@@ -44,6 +44,15 @@ packages/mcp-server/src/
   build-server.ts              buildServer(getOperationContext, getWritePolicy) — registers both tools
   server.ts                    stdio entry point — the only file that reads GITHUB_TOKEN / PR_REVIEWER_WRITE_POLICY
   logger.ts                    stderr-only logger (stdout is the MCP wire, never write to it)
+
+packages/orchestrator/src/
+  provider.ts                  LLMProvider interface + Message/ToolCall/ToolSpec types — zero SDK deps
+  providers/openrouter.ts      the only file that imports `ai`/`@openrouter/ai-sdk-provider`
+  tool-caller.ts                ToolCaller interface — the loop's only view of MCP
+  mcp-tool-caller.ts            real ToolCaller: spawns packages/mcp-server/dist/server.js over stdio
+  review.ts                    reviewSchema (the agent's final output) + RunResult/TraceEvent
+  system-prompt.ts              SYSTEM_PROMPT, kept as its own versionable constant
+  run.ts                        runReview() — the loop, all five guardrails, repo pinning, context budget
 ```
 
 `packages/mcp-server` targets the MCP TypeScript SDK **v2** (`@modelcontextprotocol/server` / `@modelcontextprotocol/client`, spec `2026-07-28`) — a rewrite of the pre-v2 `@modelcontextprotocol/sdk` package. Its API differs meaningfully from that older package (e.g. `serveStdio(factory)` from `@modelcontextprotocol/server/stdio` instead of manually constructing `StdioServerTransport` and calling `server.connect()`; `import * as z from 'zod/v4'`). When touching this package, verify assumptions against the installed package's own `.d.mts` rather than trusting general MCP SDK familiarity — the cancellation signal, for instance, is at `ctx.mcpReq.signal`, not `ctx.signal`, despite what the type nesting might suggest at a glance.
@@ -51,6 +60,21 @@ packages/mcp-server/src/
 `buildServer`'s credential seam is the load-bearing design decision in this package: it takes a `GetOperationContext` callback (`(signal) => OperationContext | Promise<OperationContext>`) rather than reading `process.env` or building a `GitHubClient` itself. `server.ts` is the only file that knows the token comes from `GITHUB_TOKEN` — a future remote/HTTP adapter would supply a different closure (reading an OAuth-authenticated request) without changing `build-server.ts` at all.
 
 `post_pr_comment`'s `dryRun` gets the same treatment via a second callback, `GetWritePolicy` (`'confirm' | 'deny' | 'dry-run'`). It's deliberately not a field on `postPrCommentInputSchema` — the orchestrator and the MCP server are different *processes* connected over stdio, so there's no in-process closure a per-call host decision could travel through, and there is no other channel to carry a host decision except the wire itself, which the model can also see. The seam is therefore process-level, not call-level: `server.ts` reads `PR_REVIEWER_WRITE_POLICY` once at startup (same pattern as `GITHUB_TOKEN`), defaulting to `'dry-run'` for anything unset or unrecognised. A future orchestrator sets that env var when it spawns this server as a child process, based on its own `--dry-run` flag or automated policy — see milestone 3 stage 4's host-side confirmation gate. The server-side `input_required` elicitation from the PRD is a separate, later milestone and is explicitly not this.
+
+### The orchestrator (`packages/orchestrator`)
+
+`LLMProvider` (`provider.ts`) has zero dependency on `ai` or OpenRouter — that boundary is deliberate, so a second, differently-built provider (milestone 4) implements the same interface without this file changing. `providers/openrouter.ts` is the complete mapping for that one SDK: `Message[]` ↔ AI SDK's `ModelMessage[]`, MCP's raw JSON Schema straight into `jsonSchema()`/`dynamicTool()` (no hand-written schema, no re-derivation from Zod — the MCP SDK already derived it once from core's Zod schemas), and `generateText`'s default `stopWhen: isStepCount(1)` is relied on rather than overridden, which is what keeps the multi-step tool-calling loop in `run.ts` rather than inside the SDK.
+
+Same idea for MCP: `run.ts`'s loop only ever depends on the small `ToolCaller` interface (`tool-caller.ts`), never on `@modelcontextprotocol/client` directly. `McpToolCaller` (`mcp-tool-caller.ts`) is the real implementation — it spawns `packages/mcp-server/dist/server.js` via `StdioClientTransport` (note: that transport does **not** inherit the parent's environment when `env` is omitted; it falls back to a filtered `getDefaultEnvironment()`, so `GITHUB_TOKEN`/`PR_REVIEWER_WRITE_POLICY` must be explicitly merged in — this is also where the orchestrator exercises milestone 3 stage 1's write-policy seam, once per run). Every guardrail test runs against `FakeToolCaller` instead, so none of them spawn a subprocess.
+
+`reviewSchema` (`review.ts`) is the agent's final output shape. It doesn't live in core (not a tool's input/output — no operation produces it) or in a provider file (must survive a provider swap). It lives here because the orchestrator is what produces and validates it. `RunResult` wraps it with `hitCap`/`iterations`/`trace` — deliberately kept separate from `reviewSchema` itself, since that schema's job is validating untrusted model output and mixing in our own execution bookkeeping would weaken that.
+
+`run.ts`'s loop implements five guardrails, each with its own test in `test/run.test.ts`:
+1. **Iteration cap** (default 8) — hard stop, no extra "let me wrap up" call; on hitting it, returns a locally-synthesized best-effort `Review` with `hitCap: true`.
+2. **Tool-failure recovery** — an `isError` `ToolCallOutcome` becomes a `tool`-role message and the loop continues; `McpToolCaller` parses the MCP error's JSON text back into an object first, so `retryable` stays visible to the model instead of being buried in a re-stringified blob.
+3. **Repo pinning** — before any `toolCaller.callTool()`, a structural check (`checkRepoPin`) compares any `owner`/`repo`/`prNumber` in the call's `input` against the run's pinned `PrRef`; mismatches are rejected locally and never reach `ToolCaller` at all.
+4. **Output validation + one repair** — the final no-tool-calls text response is parsed (fence-stripped, outermost `{...}` extracted) against `reviewSchema`; on failure, exactly one repair round-trip sends the parse error back; failing twice throws `ReviewParseError` rather than returning a half-parsed object.
+5. **Context budget** — a chars/4 token estimate over the running conversation; once over `maxContextTokens`, the oldest assistant-tool-call + its tool-result messages are dropped as a matched pair (never the system prompt or the initial pinned-PR user message) until back under budget.
 
 ### Two rules that shape every operation (do not violate these)
 
@@ -93,6 +117,8 @@ Tests are offline and deterministic — the GitHub client sits behind the `GitHu
 `packages/mcp-server/test/helpers/fake-github.ts` is a separate, minimal copy of the same pattern rather than a cross-package import — core's helper isn't part of core's published `exports`, so each package that needs it writes its own small version. `packages/mcp-server/test/contract.test.ts` drives the server end-to-end through `InMemoryTransport.createLinkedPair()` and a real `Client` from `@modelcontextprotocol/client` (no process spawn) — this is the pattern to extend when a second tool gets registered.
 
 `scripts/smoke-get-pr-diff.ts` is a throwaway (not part of `npm test`) script that exercises `getPrDiff` against the *real* GitHub API — run it with `GITHUB_TOKEN=... node --experimental-strip-types scripts/smoke-get-pr-diff.ts <pr-ref>` after `npm run build`, since it imports the compiled `@pr-reviewer/core` rather than source (Node's type-stripping does not resolve the `.js`-extension imports inside core's own source to their `.ts` files).
+
+`packages/orchestrator/test/helpers/` has `fakeProvider(script)` (scripted `LLMProvider` responses, throws if called more times than scripted — a runaway loop fails the test instead of hanging) and `fakeToolCaller(tools, results)` (same idea for `ToolCaller`). `test/openrouter.test.ts` tests the real `ai` + `@openrouter/ai-sdk-provider` request/response encoding offline by injecting a fake `fetch` (same pattern as `GitHubClientConfig.fetchImpl`), not by mocking `generateText` itself — two of the first-draft assertions there were wrong about the wire format (system content comes back as a content-part array, not a bare string; a tool-result's `content` is already a JSON *string*, so re-stringifying it double-escapes) and were fixed against the real observed payloads. `test/run.test.ts` covers all five guardrails; each test doubles as the thing that would fail if that guardrail were removed (e.g. the iteration-cap test scripts exactly 8 responses — a bug that removed the cap would make `fakeProvider` itself throw on a 9th call, not just fail an assertion).
 
 ## TypeScript project structure
 
