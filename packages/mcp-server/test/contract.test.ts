@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Client } from '@modelcontextprotocol/client';
-import { OperationError, getPrDiffOutputSchema, type GitHubClient } from '@pr-reviewer/core';
+import { OperationError, getFileContentsOutputSchema, getPrDiffOutputSchema, type GitHubClient } from '@pr-reviewer/core';
 import { buildServer, type WritePolicy } from '../src/build-server.js';
 import {
   commentPayload,
   commentRoute,
+  contentsRoute,
   fakeGitHub,
+  fileContentsPayload,
   filePayload,
   filesRoute,
   prRoute,
@@ -80,6 +82,54 @@ describe('mcp-server contract', () => {
     const result = await client.callTool({ name: 'get_pr_diff', arguments: { owner: 'acme' } });
 
     expect(result.isError).toBe(true);
+  });
+
+  it('lists get_file_contents with a schema in place', async () => {
+    const client = await connectedClient(fakeGitHub([]));
+
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === 'get_file_contents');
+
+    expect(tool).toBeDefined();
+    expect(tool?.inputSchema).toBeDefined();
+    expect(tool?.outputSchema).toBeDefined();
+  });
+
+  it('returns file content satisfying the declared output schema', async () => {
+    const github = fakeGitHub([contentsRoute(fileContentsPayload('const x = 1;\nconst y = 2;\n'))]);
+    const client = await connectedClient(github);
+
+    const result = await client.callTool({
+      name: 'get_file_contents',
+      arguments: { ...VALID_ARGS, path: 'src/x.ts', ref: 'a'.repeat(40) },
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(() => getFileContentsOutputSchema.parse(result.structuredContent)).not.toThrow();
+  });
+
+  it('funnels a get_file_contents failure into a structured tool failure, not a crash', async () => {
+    const github = fakeGitHub([
+      {
+        match: (req) => req.path.includes('/contents/'),
+        respond: () => {
+          throw new OperationError('not_found', 'File not found');
+        },
+      },
+    ]);
+    const client = await connectedClient(github);
+
+    const result = await client.callTool({
+      name: 'get_file_contents',
+      arguments: { ...VALID_ARGS, path: 'missing.ts', ref: 'a'.repeat(40) },
+    });
+
+    expect(result.isError).toBe(true);
+    const block = result.content[0] as { type: string; text: string };
+    expect(block.type).toBe('text');
+    expect(JSON.parse(block.text)).toMatchObject({
+      error: { code: 'not_found', retryable: false },
+    });
   });
 
   it('lists post_pr_comment with a schema in place', async () => {

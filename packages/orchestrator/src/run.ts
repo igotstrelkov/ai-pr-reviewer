@@ -29,8 +29,16 @@ export interface RunOptions {
   signal?: AbortSignal;
 }
 
-const DEFAULT_MAX_ITERATIONS = 8;
-const DEFAULT_MAX_TOKENS_PER_CALL = 4096;
+// Both sized from live evidence, not guesswork: milestone 5's verification
+// against real PRs showed a thorough model (gpt-5.2) legitimately still
+// investigating get_file_contents reads at iteration 8 on a large truncated
+// diff (hitting the old cap with zero findings, not a runaway loop), and
+// separately hitting the old 4096-token ceiling mid-answer on a normal-sized
+// review, burning a full round-trip on the repair guardrail. Still a hard
+// ceiling, not unbounded — just wide enough for a model that actually uses
+// the recovery tools this project gives it.
+const DEFAULT_MAX_ITERATIONS = 15;
+const DEFAULT_MAX_TOKENS_PER_CALL = 8192;
 const DEFAULT_MAX_CONTEXT_TOKENS = 100_000;
 
 export async function runReview(options: RunOptions): Promise<RunResult> {

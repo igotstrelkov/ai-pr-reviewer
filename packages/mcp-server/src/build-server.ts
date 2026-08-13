@@ -1,7 +1,11 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import {
+  GET_FILE_CONTENTS_TOOL_DESCRIPTION,
   GET_PR_DIFF_TOOL_DESCRIPTION,
   POST_PR_COMMENT_TOOL_DESCRIPTION,
+  getFileContents,
+  getFileContentsInputSchema,
+  getFileContentsOutputSchema,
   getPrDiff,
   getPrDiffInputSchema,
   getPrDiffOutputSchema,
@@ -66,6 +70,29 @@ export function buildServer(
       } catch (err) {
         const structured = toOperationError(err).toStructured();
         logger.error(`get_pr_diff failed: ${JSON.stringify(structured)}`);
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify(structured) }],
+          isError: true,
+        };
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_file_contents',
+    {
+      description: GET_FILE_CONTENTS_TOOL_DESCRIPTION,
+      inputSchema: getFileContentsInputSchema,
+      outputSchema: getFileContentsOutputSchema,
+    },
+    async (args, ctx) => {
+      try {
+        const opCtx = await getOperationContext(ctx.mcpReq.signal);
+        const result = await getFileContents(args, opCtx);
+        return { content: [], structuredContent: result };
+      } catch (err) {
+        const structured = toOperationError(err).toStructured();
+        logger.error(`get_file_contents failed: ${JSON.stringify(structured)}`);
         return {
           content: [{ type: 'text' as const, text: JSON.stringify(structured) }],
           isError: true,
