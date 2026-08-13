@@ -87,8 +87,14 @@ function toModelMessages(messages: Message[]): ModelMessage[] {
               type: 'tool-result',
               toolCallId: result.toolCallId,
               toolName: result.toolName,
+              // A structured error (from an MCP isError result) is an
+              // object, not a preformatted string — String(obj) would
+              // collapse it to "[object Object]" and bury `retryable` from
+              // the model. Only a bare string goes through error-text.
               output: result.isError
-                ? { type: 'error-text', value: String(result.output) }
+                ? typeof result.output === 'string'
+                  ? { type: 'error-text', value: result.output }
+                  : { type: 'error-json', value: result.output as never }
                 : { type: 'json', value: result.output as never },
             },
           ],
